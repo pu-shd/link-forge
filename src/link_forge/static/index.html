@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Links — {{ EVENT_TITLE }}</title>
+<link rel="stylesheet" href="/ui/tokens/tokens.css">
+<link rel="stylesheet" href="/ui/components/layout.css">
+<link rel="stylesheet" href="/ui/components/buttons.css">
+<style>{{ THEME_VARS }}</style>
+<style>
+  body{margin:0;font-family:var(--pt-font-body,system-ui,sans-serif);color:#1a1a1a}
+  header{border-bottom:3px solid var(--pt-brand-70,#e77500);padding:.9rem 1rem}
+  header h1{margin:0;font-size:1.2rem}
+  main{max-width:74rem;margin:0 auto;padding:1rem 1rem 4rem;
+       display:grid;grid-template-columns:20rem 1fr;gap:1.2rem}
+  @media (max-width:60rem){main{grid-template-columns:1fr}}
+  .panel{border:1px solid #e0e0e0;border-radius:8px;padding:.9rem}
+  .panel h2{margin:.1rem 0 .6rem;font-size:.95rem}
+  textarea{width:100%;min-height:8rem;font-family:ui-monospace,monospace;font-size:.8rem;
+           border:1px solid #bbb;border-radius:4px;padding:.4rem}
+  input[type=search],select{width:100%;padding:.4rem;border:1px solid #bbb;border-radius:4px}
+  .person{border:1px solid #ddd;border-radius:6px;padding:.35rem .5rem;margin-bottom:.3rem;
+          cursor:pointer;font-size:.87rem;background:#fff}
+  .person[aria-selected="true"]{border-color:var(--pt-brand-70,#e77500);
+    box-shadow:0 0 0 2px color-mix(in srgb,var(--pt-brand-70,#e77500) 22%,transparent)}
+  .link{border:1px solid #e0e0e0;border-radius:8px;padding:.8rem;margin-bottom:.7rem}
+  .link h3{margin:0 0 .25rem;font-size:.95rem}
+  .url{font-family:ui-monospace,monospace;font-size:.76rem;color:#444;word-break:break-all;
+       background:#fafafa;border:1px solid #eee;border-radius:4px;padding:.4rem;margin:.4rem 0}
+  .tags{display:flex;gap:.4rem;flex-wrap:wrap;margin-bottom:.3rem}
+  .tag{font-size:.72rem;padding:.05rem .45rem;border-radius:999px;background:#eee;color:#444}
+  .tag.bearer{background:#fce8e6;color:#a51d24}
+  .tag.pii{background:#fff3cd;color:#7a5b00}
+  .warn{background:#fff8e6;border-left:3px solid #d9a300;padding:.45rem .6rem;
+        font-size:.82rem;margin-top:.4rem}
+  .muted{color:#666;font-size:.84rem}
+  #toast{position:fixed;bottom:1rem;left:50%;transform:translateX(-50%);background:#1a1a1a;
+         color:#fff;padding:.55rem 1rem;border-radius:4px;opacity:0;transition:opacity .2s;
+         pointer-events:none}
+  #toast.show{opacity:1}
+</style>
+</head>
+<body>
+<header><h1>Per-person links — {{ EVENT_TITLE }}</h1></header>
+<main>
+  <aside class="panel">
+    <h2>People</h2>
+    <p class="muted" id="source"></p>
+    <label class="muted" for="paste">Paste a CSV with an <code>email</code> column</label>
+    <textarea id="paste" placeholder="email,first_name,last_name&#10;ada@example.edu,Ada,Lovelace"></textarea>
+    <div style="margin:.5rem 0"><button class="pt-btn" id="load">Load</button></div>
+    <input id="q" type="search" placeholder="Search…" aria-label="Search people">
+    <div id="people" style="margin-top:.6rem"></div>
+  </aside>
+
+  <section>
+    <div class="panel" style="margin-bottom:.9rem">
+      <h2 id="who">Select somebody</h2>
+      <label class="muted" for="role">Role (decides which links apply)</label>
+      <select id="role"></select>
+    </div>
+    <div id="links"></div>
+  </section>
+</main>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script id="profile" type="application/json">{{ PROFILE_JSON }}</script>
+<script type="module">
+import { escapeHtml } from "/ui/js/esc.js";
+
+const profile = JSON.parse(document.getElementById("profile").textContent);
+const el = id => document.getElementById(id);
+let people = [], current = null;
+
+function toast(m){ const t=el("toast"); t.textContent=m; t.classList.add("show");
+  setTimeout(()=>t.classList.remove("show"),2400); }
+
+el("role").innerHTML = `<option value="">(no role)</option>` +
+  (profile.roles?.options ?? []).map(r=>`<option value="${escapeHtml(r.key)}">${escapeHtml(r.label)}</option>`).join("");
+
+function renderPeople(){
+  const q = el("q").value.trim().toLowerCase();
+  const rows = q ? people.filter(p=>[p.first_name,p.last_name,p.email]
+      .filter(Boolean).join(" ").toLowerCase().includes(q)) : people;
+  el("people").innerHTML = rows.length ? rows.map(p=>`
+    <div class="person" data-email="${escapeHtml(p.email)}"
+         aria-selected="${current?.email===p.email}">
+      ${escapeHtml([p.first_name,p.last_name].filter(Boolean).join(" ") || p.email)}
+      <div class="muted">${escapeHtml(p.email)}</div>
+    </div>`).join("") : `<p class="muted">Nobody loaded yet.</p>`;
+}
+
+async function renderLinks(){
+  if (!current) { el("links").innerHTML = ""; return; }
+  el("who").textContent = [current.first_name,current.last_name].filter(Boolean).join(" ") || current.email;
+
+  const res = await fetch("/api/links", { method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({ ...current, role: el("role").value || null }) });
+  if (!res.ok) { el("links").innerHTML = `<p class="muted">Could not build links.</p>`; return; }
+
+  const links = await res.json();
+  el("links").innerHTML = links.length ? links.map(l=>`
+    <div class="link">
+      <div class="tags">
+        <span class="tag ${escapeHtml(l.sensitivity)}">${escapeHtml(l.sensitivity)}</span>
+        <span class="tag">${escapeHtml(l.param_style)} params</span>
+      </div>
+      <h3>${escapeHtml(l.label)}</h3>
+      <div class="url">${escapeHtml(l.url)}</div>
+      <button class="pt-btn" data-copy="${escapeHtml(l.url)}">Copy link</button>
+      ${l.warning ? `<div class="warn">${escapeHtml(l.warning)}</div>` : ""}
+    </div>`).join("") : `<p class="muted">No links apply to this person.</p>`;
+}
+
+el("people").addEventListener("click", ev => {
+  const card = ev.target.closest(".person"); if (!card) return;
+  current = people.find(p=>p.email===card.dataset.email) ?? null;
+  renderPeople(); renderLinks();
+});
+
+el("links").addEventListener("click", async ev => {
+  const btn = ev.target.closest("button[data-copy]"); if (!btn) return;
+  const text = btn.dataset.copy;
+  try {
+    // navigator.clipboard needs a secure context; fall back for plain http.
+    if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
+    else {
+      const ta = document.createElement("textarea");
+      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove();
+    }
+    toast("Copied");
+  } catch { toast("Could not copy — select the text instead"); }
+});
+
+el("load").addEventListener("click", async () => {
+  const csv = el("paste").value.trim(); if (!csv) return;
+  const res = await fetch("/api/roster/paste", { method:"POST",
+    headers:{"Content-Type":"application/json"}, body: JSON.stringify({ csv }) });
+  if (!res.ok) return toast((await res.json()).detail ?? "Could not parse");
+  people = await res.json(); current = null;
+  el("source").textContent = `${people.length} pasted`;
+  renderPeople(); renderLinks();
+});
+
+el("q").addEventListener("input", renderPeople);
+el("role").addEventListener("change", renderLinks);
+
+(async () => {
+  const res = await fetch("/api/roster");
+  if (res.ok) {
+    people = await res.json();
+    el("source").textContent = `${people.length} from the reconciler`;
+  } else {
+    el("source").textContent = "No roster source configured — paste a CSV.";
+  }
+  renderPeople();
+})();
+</script>
+</body>
+</html>
