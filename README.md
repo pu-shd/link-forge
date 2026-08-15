@@ -1,68 +1,36 @@
 # link-forge
 
-Prefilled per-person links: travel reimbursement, the DocuSign media-release
-PowerForm, slide upload, and tokenised speaker webform prefill.
+Generates prefilled per-person links: reimbursement forms, media releases, slide uploads, tokenized prefills.
 
-One of five applications in the [event-management stack](https://github.com/pu-shd/eventkit).
+One of five applications in the
+[event-management stack](https://github.com/pu-shd/event-stack), built on
+[eventkit](https://github.com/pu-shd/eventkit).
 
-## Stateless by design
+## What it does
 
-No database, no migrations, no backups. Everything it serves is the event
-profile's `links` section templated with a name and an email.
+- Renders one link per person from templates in the event profile.
+- Pulls a roster from the reconciler, or takes a pasted CSV.
+- Refuses to emit a bearer link for someone with no token, rather than a broken one.
+- Warns when a link puts personal data in a query string.
 
-That is also why it is its own application rather than a page inside
-`ticket-reconciler`:
-
-- the audience is event and finance staff, who should not hold an authorization
-  that also exposes payment amounts and gross revenue;
-- **it outlives the reconciler.** Reimbursement links get used for weeks after the
-  event, when the reconciler has been torn down;
-- with no schema, bolting it onto a migration-bearing application would tax that
-  application forever.
-
-## Fragment versus query — the whole point
-
-`#`-fragment parameters are **never sent to a server**: not access logs, not
-`Referer`, not a CDN. `?`-query parameters **are**, and they land in the
-destination's webserver log, in App Service logs, and in every proxy between.
-
-So each link kind declares both, and the rules are enforced rather than documented:
-
-| Combination | Behaviour |
-| --- | --- |
-| `bearer` + `fragment` | **Refused.** A fragment never reaches the server, so a credential in one cannot authenticate anything. Refusing beats shipping a link that silently does nothing. |
-| `bearer` with no token | **Omitted**, with a log line. |
-| `query` + `pii` | Rendered with a visible warning that it will be recorded in logs. |
-| `fragment` + `pii` | Fine. This is where reimbursement details belong. |
-
-Nothing logs a rendered URL — for a bearer kind, the URL *is* the credential. Log
-lines carry the kind and an eight-character hash of the address.
-
-## Speaker tokens are bearer credentials
-
-`SPEAKER_LINK_TOKENS` is a JSON object of `{email: token}`, loaded once at startup
-and held in memory. Whoever holds one of these URLs can open and edit that speaker's
-submission.
-
-Nine live ones leaked through a saved HTML page during the predecessor event. Prefer
-a Key Vault reference over a literal app setting, and regenerate them in Drupal after
-every event.
-
-## Where the people come from
-
-Either a proxied call to `ticket-reconciler` (`ROSTER_URL`), or a CSV a staff member
-pastes in. A pasted roster lives for the duration of the request and is never
-written to disk.
-
-The parser tolerates what real exports look like: a BOM, `Email Address` headers,
-quoted commas, and `"Lovelace, Ada"`.
+**Keep this one running after the event** — reimbursements arrive for weeks.
 
 ## Quickstart
 
 ```sh
-docker-compose run --rm test     # the whole suite, same command as CI
-docker-compose up app            # http://localhost:8000
+docker-compose up            # http://localhost:8000
+docker-compose run --rm test
 ```
+
+## Routes
+
+| Route | Auth | |
+|---|---|---|
+| `GET /` | user | roster and link cards |
+| `GET /api/links?email=` | user | rendered links for one person |
+| `GET /api/link-kinds` | user | what the profile configures |
+| `POST /api/roster/paste` | user | CSV → rows, never persisted |
+| `GET /healthz` | none | liveness |
 
 ## Configuration
 
@@ -77,52 +45,42 @@ docker-compose up app            # http://localhost:8000
 There is deliberately no `DATABASE_URL`, no `DRUPAL_WEBHOOK_TOKEN` and no
 `ENABLE_RESTORE`: this application stores nothing and subscribes to nothing.
 
-## Adding a link kind
+## Stateless by design
 
-Add it to `links` in the event profile. No code change:
+No database, no migrations, nothing to back up. Speaker tokens are held in
+memory from an environment variable or Key Vault.
 
-```yaml
-links:
-  media_release:
-    label: "Media release (DocuSign PowerForm)"
-    url: "https://na3.docusign.net/Member/PowerFormSigning.aspx"
-    param_style: query
-    sensitivity: pii
-    query_params_from_env: { PowerFormId: DOCUSIGN_MEDIA_RELEASE_FORM_ID }
-    prefill:
-      Signer_UserName: "{full_name}"
-      Signer_Email: "{email}"
-    roles: [Speaker]      # omit to offer it to everybody
-```
+## Fragment versus query
 
-Available placeholders: `{email}`, `{first_name}`, `{last_name}`, `{full_name}`,
-`{token}`. An unknown one raises at render rather than producing an empty value —
-a reimbursement link that silently loses the signer's name looks fine and is
-useless.
+`#fragment` parameters never reach a server — not access logs, not `Referer`,
+not a proxy. `?query` parameters do.
+
+Each link kind declares `param_style` and `sensitivity`. A `bearer` kind with
+`fragment` is refused; a `query` + `pii` kind renders a warning.
+
+Logs record the link kind and a hash prefix of the email — never a rendered URL.
+
+## Speaker tokens are bearer credentials
+
+Whoever holds one can edit that person's submission. Never commit one, never put
+one in a shared document, and rotate after the event.
 
 ## Deploying
 
 ```zsh
-eventkit azure deploy --event my-event-2027 --dry-run   # every az command, none run
+eventkit azure deploy --event my-event-2027 --dry-run   # prints every az command
 eventkit azure deploy --event my-event-2027
 ```
 
-`deploy/app.conf` declares what the toolkit needs: the settings to prompt for,
-generate or compute, and the manual gates this application requires. For
-link-forge, every route is behind Easy Auth, and there is no database to back up.
+Idempotent and resumable; it joins the event's existing resource group, plan and
+registry or creates them. `deploy/app.conf` declares the settings and gates.
+Every route is behind Easy Auth, and there is no database to back up.
 
-The toolkit is idempotent and resumable — it joins the event's existing resource
-group, plan and registry, or creates them if this is the event's first
-application. It is the **only** writer of application settings; do not also set
-them in a workflow. Full documentation:
-[`docs/azure/`](https://github.com/pu-shd/eventkit/blob/main/docs/azure/README.md).
-
-CI/CD templates for deploy, test, backup, drift, admin tasks and teardown ship
-with eventkit:
+CI/CD templates:
 
 ```zsh
-cp "$(python -c 'import eventkit.azure as a; print(a.templates_path())')"/workflows/deploy.yml \
-   .github/workflows/
+TPL="$(python -c 'import eventkit.azure as a; print(a.templates_path())')"
+cp "$TPL"/workflows/{deploy,test,backup}.yml .github/workflows/
 ```
 
 Without Azure, the container runs anywhere:
@@ -130,9 +88,12 @@ Without Azure, the container runs anywhere:
 ```sh
 docker build --target runtime -t link-forge .
 docker run -p 8000:8000 \
+  -v "$PWD/event-profile.yaml:/app/event-profile.yaml:ro" \
   -e AUTHORIZED_PRINCIPALS="you@example.edu" \
   link-forge
 ```
+
+→ [Deployment guide](https://github.com/pu-shd/eventkit/blob/main/docs/azure/README.md)
 
 ## Licence
 
